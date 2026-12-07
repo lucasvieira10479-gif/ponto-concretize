@@ -4,6 +4,10 @@ from collections import defaultdict
 from datetime import date, datetime, time
 
 import openpyxl
+from PIL import Image
+from pydantic import BaseModel, Field
+from google import genai
+from google.genai import types
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import streamlit as st
 
@@ -28,9 +32,22 @@ if not st.session_state["autenticado"]:
         else:
             st.error("Código de acesso inválido.")
     st.stop()
-st.title("⏱️ Conversor de Ponto Eletrônico")
-st.write("Suba o arquivo `.txt` extraído do relógio de ponto para gerar a planilha formatada no padrão da empresa.")
 
+# ==========================================
+# ESTRUTURA DE DADOS PARA O PONTO MANUAL
+# ==========================================
+class RegistroDia(BaseModel):
+    dia: int = Field(description="Número do dia do mês (1 a 31)")
+    manha_entrada: str = Field(default="", description="Horário de entrada da manhã (HH:MM) ou vazio")
+    manha_saida: str = Field(default="", description="Horário de saída da manhã (HH:MM) ou vazio")
+    tarde_entrada: str = Field(default="", description="Horário de entrada da tarde (HH:MM) ou vazio")
+    tarde_saida: str = Field(default="", description="Horário de saída da tarde (HH:MM) ou vazio")
+    observacao: str = Field(default="", description="Motivo ou status caso não haja batida (ex: Domingo, Feriado, Sábado, Falta, Banco de Horas, Atestado)")
+
+class CartaoPonto(BaseModel):
+    funcionario: str = Field(description="Nome do empregado escrito no cartão")
+    mes_ano: str = Field(description="Mês e ano do cartão (ex: Novembro/2026)")
+    registros: list[RegistroDia] = Field(description="Lista com todos os dias lidos nas imagens, em ordem crescente")
 # Barra lateral para configurações rápidas (útil se vender para outras empresas depois)
 with st.sidebar:
     st.header("Configurações")
@@ -296,21 +313,118 @@ def gerar_excel(conteudo_texto: str, nome_empresa: str, funcao: str, cidade: str
     return buffer, nome_arquivo
 
 # ==========================================
-# INTERFACE DE UPLOAD E DOWNLOAD
+# INTERFACE PRINCIPAL (DUAS ABAS)
 # ==========================================
-arquivo_upado = st.file_uploader("Selecione o arquivo .txt do ponto eletrônico", type=["txt"])
+st.title("⏱️ Conversor de Ponto - Concretize")
 
-if arquivo_upado is not None:
-    try:
-        conteudo = arquivo_upado.read().decode("utf-8", errors="replace")
-        excel_bytes, nome_saida = gerar_excel(conteudo, empresa, funcao_padrao, cidade_assinatura)
-        
-        st.success("✅ Planilha gerada com sucesso!")
+aba_txt, aba_foto = st.tabs(["📄 Arquivo do Relógio (.txt)", "📸 Foto do Ponto Manual"])
+
+# ------------------------------------------
+# ABA 1: ARQUIVO DO RELÓGIO (.TXT)
+# ------------------------------------------
+with aba_txt:
+    st.write("Suba o arquivo `.txt` extraído do relógio de ponto para gerar a planilha formatada no padrão da empresa.")
+    arquivo_upado = st.file_uploader("Selecione o arquivo .txt do ponto eletrônico", type=["txt"])
+
+    if arquivo_upado is not None:
+        try:
+            conteudo = arquivo_upado.read().decode("utf-8", errors="replace")
+            excel_bytes, nome_saida = gerar_excel(conteudo, empresa, funcao_padrao, cidade_assinatura)
+
+            st.success("✅ Planilha gerada com sucesso!")
+            st.download_button(
+                label="📥 Baixar Planilha Pronta (.xlsx)",
+                data=excel_bytes,
+                file_name=nome_saida,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+        except Exception as e:
+            st.error(f"Erro ao processar o arquivo: {e}")
+
+# ------------------------------------------
+# ABA 2: FOTO DO PONTO MANUAL (IA)
+# ------------------------------------------
+with aba_foto:
+    st.subheader("Leitura de Cartão de Ponto Manual")
+    fotos = st.file_uploader(
+        "Envie 1 ou 2 fotos do cartão (frente e verso)",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True
+    )
+
+    if fotos:
+        if len(fotos) > 2:
+            st.warning("Envie no máximo 2 fotos por funcionário (1ª e 2ª quinzena).")
+        else:
+            if st.button("🔍 Ler horários com IA"):
+                with st.spinner("Lendo cartão de ponto..."):
+                    imagens_pil = [Image.open(f) for f in fotos]
+                    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+                    prompt = """
+                    Analise as imagens deste cartão de ponto manual (frente e/ou verso).
+                    Extraia o nome do funcionário, o mês/ano e os registros de todos os dias (1 a 31).
+                    Regras importantes:
+                    1. Formate os horários sempre como HH:MM (ex: 07:02, 11:04, 12:01, 17:00).
+                    2. Se o dia tiver uma palavra ou motivo escrito nas colunas (como Domingo, Feriado, Sábado, Falta, Banco de Horas, Atestado), deixe os horários vazios e coloque o texto exatamente no campo 'observacao'.
+                    3. IGNORE completamente as colunas 'EXTRA' e 'Horas Extras' (onde costumam anotar nomes de obras como Casa Branca, Heloísa, CB, H). Não extraia nada dessas colunas.
+                    """
+
+                    resposta = client.models.generate_content(
+                        model="gemini-3.5-flash-lite",
+                        contents=[prompt, *imagens_pil],
+                        config=types.GenerateContentConfig(
+                            temperature=0.0,
+                            response_mime_type="application/json",
+                            response_schema=CartaoPonto,
+                        ),
+                    )
+                    st.session_state["dados_cartao"] = resposta.parsed.model_dump()
+
+    if "dados_cartao" in st.session_state:
+        dados = st.session_state["dados_cartao"]
+        st.success(f"**Funcionário:** {dados['funcionario']} | **Período:** {dados['mes_ano']}")
+        st.caption("Confira os horários abaixo. Se a IA leu algum número errado, clique na célula para corrigir:")
+
+        registros_editados = st.data_editor(
+            dados["registros"],
+            use_container_width=True,
+            num_rows="dynamic",
+            column_config={
+                "dia": "Dia",
+                "manha_entrada": "Manhã Ent.",
+                "manha_saida": "Manhã Saída",
+                "tarde_entrada": "Tarde Ent.",
+                "tarde_saida": "Tarde Saída",
+                "observacao": "Observação / Motivo",
+            }
+        )
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Ponto Manual"
+        ws.append(["Funcionário", dados["funcionario"], "Período", dados["mes_ano"]])
+        ws.append([])
+        ws.append(["Dia", "Manhã Entrada", "Manhã Saída", "Tarde Entrada", "Tarde Saída", "Observação / Motivo"])
+
+        for reg in registros_editados:
+            ws.append([
+                reg.get("dia", ""),
+                reg.get("manha_entrada", ""),
+                reg.get("manha_saida", ""),
+                reg.get("tarde_entrada", ""),
+                reg.get("tarde_saida", ""),
+                reg.get("observacao", "")
+            ])
+
+        buffer = io.BytesIO()
+        wb.save(buffer)
+        buffer.seek(0)
+
+        nome_arquivo = f"ponto_{dados['funcionario'].replace(' ', '_')}.xlsx"
         st.download_button(
-            label="📥 Baixar Planilha Pronta (.xlsx)",
-            data=excel_bytes,
-            file_name=nome_saida,
+            label="📥 Baixar Planilha Excel",
+            data=buffer,
+            file_name=nome_arquivo,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
-    except Exception as e:
-        st.error(f"Erro ao processar o arquivo: {e}")
