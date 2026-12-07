@@ -11,7 +11,23 @@ import streamlit as st
 # CONFIGURAÇÃO DA PÁGINA
 # ==========================================
 st.set_page_config(page_title="Gerador de Ponto - Concretize", page_icon="⏱️", layout="centered")
+# ==========================================
+# CONTROLE DE ACESSO
+# ==========================================
+if "autenticado" not in st.session_state:
+    st.session_state["autenticado"] = False
 
+if not st.session_state["autenticado"]:
+    st.title("🔒 Acesso Restrito")
+    codigo = st.text_input("Digite seu código de acesso:", type="password")
+    if st.button("Entrar"):
+        codigos_validos = st.secrets.get("CODIGOS_ACESSO", [])
+        if codigo in codigos_validos:
+            st.session_state["autenticado"] = True
+            st.rerun()
+        else:
+            st.error("Código de acesso inválido.")
+    st.stop()
 st.title("⏱️ Conversor de Ponto Eletrônico")
 st.write("Suba o arquivo `.txt` extraído do relógio de ponto para gerar a planilha formatada no padrão da empresa.")
 
