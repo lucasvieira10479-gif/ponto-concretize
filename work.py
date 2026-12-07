@@ -1,0 +1,300 @@
+import calendar
+import io
+from collections import defaultdict
+from datetime import date, datetime, time
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+import streamlit as st
+
+# ==========================================
+# CONFIGURAÇÃO DA PÁGINA
+# ==========================================
+st.set_page_config(page_title="Gerador de Ponto - Concretize", page_icon="⏱️", layout="centered")
+
+st.title("⏱️ Conversor de Ponto Eletrônico")
+st.write("Suba o arquivo `.txt` extraído do relógio de ponto para gerar a planilha formatada no padrão da empresa.")
+
+# Barra lateral para configurações rápidas (útil se vender para outras empresas depois)
+with st.sidebar:
+    st.header("Configurações")
+    empresa = st.text_input("Nome da Empresa", value="CONCRETIZE")
+    funcao_padrao = st.text_input("Função Padrão", value="PROJETISTA")
+    cidade_assinatura = st.text_input("Cidade (Assinatura)", value="Ibiá")
+
+# ==========================================
+# FUNÇÕES DE CÁLCULO E FORMATAÇÃO
+# ==========================================
+FERIADOS_FIXOS = {
+    (1, 1), (21, 4), (1, 5), (7, 9), (12, 10),
+    (2, 11), (15, 11), (20, 11), (25, 12),
+}
+
+MESES_PT = {
+    1: "janeiro", 2: "fevereiro", 3: "março", 4: "abril",
+    5: "maio", 6: "junho", 7: "julho", 8: "agosto",
+    9: "setembro", 10: "outubro", 11: "novembro", 12: "dezembro"
+}
+
+DIAS_SEMANA_PT = {
+    0: "Segunda-feira", 1: "Terça-feira", 2: "Quarta-feira",
+    3: "Quinta-feira", 4: "Sexta-feira", 5: "Sábado", 6: "Domingo"
+}
+
+def minutos(hora_str: str) -> int:
+    h, m = map(int, hora_str.split(":"))
+    return h * 60 + m
+
+def para_time(hora_str):
+    if not hora_str:
+        return None
+    h, m = map(int, hora_str.split(":"))
+    return time(h, m)
+
+def alocar_batidas(batidas):
+    batidas = sorted(batidas)
+    if len(batidas) == 6:
+        return [para_time(b) for b in batidas]
+
+    e1 = s1 = e2 = ida_cafe = volta_cafe = s2 = None
+
+    manha = [b for b in batidas if minutos(b) < minutos("10:30")]
+    almoco = [b for b in batidas if minutos("10:30") <= minutos(b) < minutos("14:30")]
+    tarde = [b for b in batidas if minutos(b) >= minutos("14:30")]
+
+    if manha:
+        e1 = manha[0]
+
+    if len(almoco) >= 2:
+        s1, e2 = almoco[0], almoco[1]
+    elif len(almoco) == 1:
+        if minutos(almoco[0]) < minutos("12:15"):
+            s1 = almoco[0]
+        else:
+            e2 = almoco[0]
+
+    if len(tarde) >= 3:
+        ida_cafe, volta_cafe, s2 = tarde[0], tarde[1], tarde[-1]
+    elif len(tarde) == 2:
+        if (minutos(tarde[1]) - minutos(tarde[0])) <= 35:
+            ida_cafe, volta_cafe = tarde[0], tarde[1]
+        else:
+            ida_cafe, s2 = tarde[0], tarde[1]
+    elif len(tarde) == 1:
+        s2 = tarde[0]
+
+    return [para_time(x) for x in (e1, s1, e2, ida_cafe, volta_cafe, s2)]
+
+def quinto_dia_util_proximo_mes(ano: int, mes: int) -> date:
+    ano_seg, mes_seg = (ano + 1, 1) if mes == 12 else (ano, mes + 1)
+    uteis = 0
+    dia = 1
+    while True:
+        dt = date(ano_seg, mes_seg, dia)
+        if dt.weekday() < 5 and (dt.day, dt.month) not in FERIADOS_FIXOS:
+            uteis += 1
+            if uteis == 5:
+                return dt
+        dia += 1
+
+def gerar_excel(conteudo_texto: str, nome_empresa: str, funcao: str, cidade: str) -> tuple[io.BytesIO, str]:
+    dados = defaultdict(lambda: defaultdict(list))
+    datas_encontradas = []
+
+    for linha in conteudo_texto.splitlines()[1:]:
+        linha = linha.strip()
+        if not linha:
+            continue
+        partes = linha.split("\t")
+        if len(partes) < 4:
+            continue
+
+        nome = partes[1].strip()
+        data_str, hora_str = partes[3].strip().split()
+        dt = datetime.strptime(data_str, "%Y-%m-%d").date()
+        datas_encontradas.append(dt)
+        dados[nome][dt].append(hora_str[:5])
+
+    if not datas_encontradas:
+        raise ValueError("Nenhuma batida válida encontrada no arquivo.")
+
+    ano_ref, mes_ref = datas_encontradas[0].year, datas_encontradas[0].month
+    _, num_dias_mes = calendar.monthrange(ano_ref, mes_ref)
+    data_assinatura = quinto_dia_util_proximo_mes(ano_ref, mes_ref)
+
+    dias_uteis = sabados = dom_feriados = 0
+    for d in range(1, num_dias_mes + 1):
+        dt = date(ano_ref, mes_ref, d)
+        if (dt.day, dt.month) in FERIADOS_FIXOS or dt.weekday() == 6:
+            dom_feriados += 1
+        elif dt.weekday() == 5:
+            sabados += 1
+        else:
+            dias_uteis += 1
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    fonte_titulo = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    fonte_sub = Font(name="Calibri", size=11, bold=True)
+    fonte_cab = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    fonte_padrao = Font(name="Calibri", size=10)
+    fonte_negrito = Font(name="Calibri", size=10, bold=True)
+
+    fill_azul = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    fill_amarelo = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+
+    borda_fina = Side(border_style="thin", color="BFBFBF")
+    borda = Border(left=borda_fina, right=borda_fina, top=borda_fina, bottom=borda_fina)
+    centro = Alignment(horizontal="center", vertical="center")
+    esquerda = Alignment(horizontal="left", vertical="center")
+
+    colunas = [
+        "Data", "Dia da semana", "Entrada¹", "Saída¹",
+        "Entrada²", "Ida café", "Volta café", "Saída²",
+        "Total de horas trabalhadas", "Jornada de trabalho"
+    ]
+
+    for nome, batidas_por_dia in dados.items():
+        ws = wb.create_sheet(title=nome[:31])
+
+        ws.merge_cells("B1:K1")
+        ws["B1"] = f"HORAS TRABALHADAS - {nome_empresa.upper()}"
+        ws["B1"].font = fonte_titulo
+        ws["B1"].fill = fill_azul
+        ws["B1"].alignment = centro
+
+        ws["B2"] = f"Mês - {MESES_PT[mes_ref].capitalize()}"
+        ws["B2"].font = fonte_sub
+
+        ws["L1"], ws["M1"] = "EMPREGADO:", nome.upper()
+        ws["L1"].font, ws["M1"].font = fonte_negrito, fonte_negrito
+
+        ws["L2"], ws["M2"] = "FUNÇÃO:", funcao.upper()
+        ws["L2"].font, ws["M2"].font = fonte_negrito, fonte_negrito
+
+        for col_idx, titulo in enumerate(colunas, start=2):
+            c = ws.cell(row=3, column=col_idx, value=titulo)
+            c.font = fonte_cab
+            c.fill = fill_azul
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border = borda
+        ws.row_dimensions[3].height = 28
+
+        ws["L3"] = "SALÁRIO:"
+        ws["L3"].font = fonte_negrito
+
+        ws["L6"], ws["M6"] = "DIAS ÚTEIS:", dias_uteis
+        ws["L7"], ws["M7"] = "SÁBADO:", sabados
+        ws["L8"], ws["M8"] = "DOM/FERIADOS:", dom_feriados
+        for r in (6, 7, 8):
+            ws.cell(r, 12).font = fonte_negrito
+            ws.cell(r, 13).alignment = centro
+
+        ws["L9"], ws["M9"] = "ENTRADA", "SAÍDA"
+        ws["L9"].font, ws["M9"].font = fonte_negrito, fonte_negrito
+        ws["L9"].alignment, ws["M9"].alignment = centro, centro
+
+        ws["L10"], ws["M10"] = time(7, 0), time(17, 0)
+        ws["L10"].number_format, ws["M10"].number_format = "hh:mm", "hh:mm"
+        ws["L10"].alignment, ws["M10"].alignment = centro, centro
+
+        ws["L12"] = "OBSERVAÇÕES:"
+        ws["L12"].font = fonte_negrito
+
+        ultima_linha = 3 + num_dias_mes
+        for dia in range(1, num_dias_mes + 1):
+            row = 3 + dia
+            dt = date(ano_ref, mes_ref, dia)
+            eh_fds_ou_feriado = (dt.weekday() >= 5) or ((dt.day, dt.month) in FERIADOS_FIXOS)
+
+            e1, s1, e2, ida_cafe, volta_cafe, s2 = alocar_batidas(batidas_por_dia.get(dt, []))
+
+            ws.cell(row, 2, dt).number_format = "dd/mm/yyyy"
+            ws.cell(row, 3, DIAS_SEMANA_PT[dt.weekday()])
+            ws.cell(row, 4, e1).number_format = "hh:mm"
+            ws.cell(row, 5, s1).number_format = "hh:mm"
+            ws.cell(row, 6, e2).number_format = "hh:mm"
+            ws.cell(row, 7, ida_cafe).number_format = "hh:mm"
+            ws.cell(row, 8, volta_cafe).number_format = "hh:mm"
+            ws.cell(row, 9, s2).number_format = "hh:mm"
+
+            formula_total = (
+                f'=IF(AND(D{row}<>"",E{row}<>""),E{row}-D{row},0)'
+                f'+IF(AND(F{row}<>"",I{row}<>""),I{row}-F{row},0)'
+                f'-IF(AND(G{row}<>"",H{row}<>""),IF((H{row}-G{row})>TIME(0,20,0),(H{row}-G{row})-TIME(0,15,0),0),0)'
+            )
+            ws.cell(row, 10, formula_total).number_format = "[h]:mm"
+
+            if eh_fds_ou_feriado:
+                jornada = None
+            elif dt.weekday() == 4:
+                jornada = time(8, 0)
+            else:
+                jornada = time(9, 0)
+            ws.cell(row, 11, jornada).number_format = "hh:mm"
+
+            for col_idx in range(2, 12):
+                cel = ws.cell(row, col_idx)
+                cel.font = fonte_padrao
+                cel.border = borda
+                cel.alignment = esquerda if col_idx == 3 else centro
+                if eh_fds_ou_feriado:
+                    cel.fill = fill_amarelo
+
+        ws["L28"] = f"{cidade}, {data_assinatura.day:02d} de {MESES_PT[data_assinatura.month]} de {data_assinatura.year}."
+        ws["L28"].font = fonte_padrao
+        ws["L30"] = "Assinatura do colaborador: ______________________________________"
+        ws["L30"].font = fonte_padrao
+
+        row_rodape = ultima_linha + 2
+        ws.cell(row_rodape, 2, "Amarelo = Feriado ou finais de Semana").fill = fill_amarelo
+        ws.cell(row_rodape, 2).font = fonte_padrao
+
+        ws.cell(row_rodape, 9, "Total trabalhado").font = fonte_negrito
+        c_tot = ws.cell(row_rodape, 10, f"=SUM(J4:J{ultima_linha})")
+        c_tot.font = fonte_negrito
+        c_tot.number_format = "[h]:mm"
+        c_tot.alignment = centro
+
+        ws.cell(row_rodape + 1, 9, "Banco de horas").font = fonte_negrito
+        c_bh = ws.cell(row_rodape + 1, 10, time(0, 0))
+        c_bh.number_format = "[h]:mm"
+        c_bh.alignment = centro
+
+        larguras = {
+            "A": 3, "B": 12, "C": 15, "D": 10, "E": 10, "F": 10,
+            "G": 10, "H": 10, "I": 10, "J": 18, "K": 16,
+            "L": 16, "M": 22
+        }
+        for col_letra, larg in larguras.items():
+            ws.column_dimensions[col_letra].width = larg
+
+        ws.freeze_panes = "B4"
+
+    # Salva na memória (BytesIO) em vez de salvar no disco
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    nome_arquivo = f"HORAS_TRABALHADAS_{MESES_PT[mes_ref].upper()}_{ano_ref}.xlsx"
+    return buffer, nome_arquivo
+
+# ==========================================
+# INTERFACE DE UPLOAD E DOWNLOAD
+# ==========================================
+arquivo_upado = st.file_uploader("Selecione o arquivo .txt do ponto eletrônico", type=["txt"])
+
+if arquivo_upado is not None:
+    try:
+        conteudo = arquivo_upado.read().decode("utf-8", errors="replace")
+        excel_bytes, nome_saida = gerar_excel(conteudo, empresa, funcao_padrao, cidade_assinatura)
+        
+        st.success("✅ Planilha gerada com sucesso!")
+        st.download_button(
+            label="📥 Baixar Planilha Pronta (.xlsx)",
+            data=excel_bytes,
+            file_name=nome_saida,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    except Exception as e:
+        st.error(f"Erro ao processar o arquivo: {e}")
