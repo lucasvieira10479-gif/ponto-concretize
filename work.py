@@ -44,16 +44,18 @@ class RegistroDia(BaseModel):
     tarde_saida: str = Field(default="", description="Horário de saída da tarde (HH:MM) ou vazio")
     observacao: str = Field(default="", description="Motivo ou status caso não haja batida (ex: Domingo, Feriado, Sábado, Falta, Banco de Horas, Atestado)")
 
-class CartaoPonto(BaseModel):
-    funcionario: str = Field(description="Nome do empregado escrito no cartão")
-    mes_ano: str = Field(description="Mês e ano do cartão (ex: Novembro/2026)")
-    registros: list[RegistroDia] = Field(description="Lista com todos os dias lidos nas imagens, em ordem crescente")
 # Barra lateral para configurações rápidas (útil se vender para outras empresas depois)
 with st.sidebar:
     st.header("Configurações")
     empresa = st.text_input("Nome da Empresa", value="CONCRETIZE")
     funcao_padrao = st.text_input("Função Padrão", value="PROJETISTA")
     cidade_assinatura = st.text_input("Cidade (Assinatura)", value="Ibiá")
+
+class CartaoPonto(BaseModel):
+    funcionario: str = Field(description="Nome do empregado escrito no cartão")
+    funcao: str = Field(default="", description="Função ou cargo escrito no cartão (ex: Pedreiro, Servente)")
+    mes_ano: str = Field(description="Mês e ano do cartão (ex: Novembro/2026)")
+    registros: list[RegistroDia] = Field(description="Lista com todos os dias lidos nas imagens, em ordem crescente")
 
 # ==========================================
 # FUNÇÕES DE CÁLCULO E FORMATAÇÃO
@@ -358,32 +360,35 @@ with aba_foto:
         else:
             if st.button("🔍 Ler horários com IA"):
                 with st.spinner("Lendo cartão de ponto..."):
-                    imagens_pil = [Image.open(f) for f in fotos]
-                    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+                    try:
+                        imagens_pil = [Image.open(f) for f in fotos]
+                        client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
-                    prompt = """
-                    Analise as imagens deste cartão de ponto manual (frente e/ou verso).
-                    Extraia o nome do funcionário, o mês/ano e os registros de todos os dias (1 a 31).
-                    Regras importantes:
-                    1. Formate os horários sempre como HH:MM (ex: 07:02, 11:04, 12:01, 17:00).
-                    2. Se o dia tiver uma palavra ou motivo escrito nas colunas (como Domingo, Feriado, Sábado, Falta, Banco de Horas, Atestado), deixe os horários vazios e coloque o texto exatamente no campo 'observacao'.
-                    3. IGNORE completamente as colunas 'EXTRA' e 'Horas Extras' (onde costumam anotar nomes de obras como Casa Branca, Heloísa, CB, H). Não extraia nada dessas colunas.
-                    """
+                        prompt = """
+                        Analise as imagens deste cartão de ponto manual (frente e/ou verso).
+                        Extraia o nome do funcionário, a função, o mês/ano e os registros de todos os dias (1 a 31).
+                        Regras importantes:
+1. Formate os horários sempre como HH:MM (ex: 07:02, 11:04, 12:01, 17:00).
+2. Se o dia tiver uma palavra ou motivo escrito nas colunas (como Domingo, Feriado, Sábado, Falta, Banco de Horas, Atestado), deixe os horários vazios e coloque o texto exatamente no campo 'observacao'.
+3. IGNORE completamente as colunas 'EXTRA' e 'Horas Extras' (onde costumam anotar nomes de obras como Casa Branca, Heloísa, CB, H). Não extraia nada dessas colunas.
+                        """
 
-                    resposta = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
-                        contents=[prompt, *imagens_pil],
-                        config=types.GenerateContentConfig(
-                            temperature=0.0,
-                            response_mime_type="application/json",
-                            response_schema=CartaoPonto,
-                        ),
-                    )
-                    st.session_state["dados_cartao"] = resposta.parsed.model_dump()
+                        resposta = client.models.generate_content(
+                            model="gemini-3.5-flash-lite",
+                            contents=[prompt, *imagens_pil],
+                            config=types.GenerateContentConfig(
+                                temperature=0.0,
+                                response_mime_type="application/json",
+                                response_schema=CartaoPonto,
+                            ),
+                        )
+                        st.session_state["dados_cartao"] = resposta.parsed.model_dump()
+                    except Exception as e:
+                        st.error(f"Erro ao comunicar com a IA. Tente novamente em alguns segundos. Detalhe: {e}")
 
     if "dados_cartao" in st.session_state:
         dados = st.session_state["dados_cartao"]
-        st.success(f"**Funcionário:** {dados['funcionario']} | **Período:** {dados['mes_ano']}")
+        st.success(f"**Funcionário:** {dados['funcionario']} | **Função:** {dados.get('funcao', '')} | **Período:** {dados['mes_ano']}")
         st.caption("Confira os horários abaixo. Se a IA leu algum número errado, clique na célula para corrigir:")
 
         registros_editados = st.data_editor(
@@ -403,7 +408,7 @@ with aba_foto:
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Ponto Manual"
-        ws.append(["Funcionário", dados["funcionario"], "Período", dados["mes_ano"]])
+        ws.append(["Funcionário", dados["funcionario"], "Função", dados.get("funcao", ""), "Período", dados["mes_ano"]])
         ws.append([])
         ws.append(["Dia", "Manhã Entrada", "Manhã Saída", "Tarde Entrada", "Tarde Saída", "Observação / Motivo"])
 
